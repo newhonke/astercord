@@ -1,0 +1,35 @@
+id = "aster_server_info"
+name = "AsterCord • サーバー情報"
+version = "0.2.0"
+description = "サーバーやチャンネルを右クリックして、サーバーID・作成日時・確認できた絵文字数を端末に通知します。"
+authors = ["AsterCord"]
+vencord = "ServerInfo"
+layers = ["ui"]
+api = 1
+events = ["ui:server_menu_action", "ui:channel_menu_action"]
+rights = ["guilds", "notify"]
+
+[[setting]]
+key = "show_id"
+kind = "bool"
+default = true
+label = "setting-show-id"
+
+[[setting]]
+key = "zone"
+kind = "choice"
+default = "JST"
+options = ["JST", "UTC"]
+label = "setting-zone"
+
+[[menu]]
+id = "aster_server_info"
+kind = "server"
+icon = "CircleInformation"
+label = "server-info"
+
+[[menu]]
+id = "aster_channel_server_info"
+kind = "channel"
+icon = "CircleInformation"
+label = "channel-server-info"

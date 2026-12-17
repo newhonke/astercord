@@ -1,0 +1,28 @@
+id = "aster_toolbox"
+name = "AsterCord • Toolbox"
+version = "0.2.0"
+description = "チャット入力欄の工具ボタンで、指定した機能を確認・切替。初期状態は確認のみ。"
+authors = ["AsterCord"]
+layers = ["ui"]
+api = 1
+events = ["ui:chat_bar_action"]
+rights = ["plugins", "notify"]
+
+[[menu]]
+kind = "chat_bar"
+label = "toolbox-label"
+id = "aster_quick"
+icon = "Wrench"
+
+[[setting]]
+key = "target"
+kind = "choice"
+default = "CallTimer"
+options = ["CallTimer","MemberCount","ImageZoom","TypingTweaks","PlatformIndicators","PlainFolderIcon","ServerListIndicators","JumpToTop","BetterRoleDot","AlwaysExpandRoles","NoTypingAnimation","ReplyTimestamp","ShowTimeoutDuration","FavoriteEmojiFirst","FixCodeblockGap","PinDMs","VoiceChatDoubleClick"]
+label = "toolbox-target"
+
+[[setting]]
+key = "toggle"
+kind = "bool"
+default = false
+label = "toolbox-toggle"

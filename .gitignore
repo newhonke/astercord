@@ -1,0 +1,16 @@
+# Build & local toolchain
+target/
+toolchain-local/
+bin/
+obj/
+
+# Release binaries & signing keys (NEVER commit private keys!)
+*.exe
+*.dll
+*.zip
+*.key
+/*.minisig
+AsterCord/release-inject/
+AsterCord/release02/
+AsterCord/release03/
+AsterCord/fork/

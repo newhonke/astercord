@@ -1,0 +1,941 @@
+//! The in-process transport's hook targets that the other locators do not cover: the gateway's
+//! frame inflater and per-frame handler, its outgoing encoder and `send_text`, and the two
+//! functions a window's next-frame callback is asked for with.
+//!
+//! Each is anchored on a fact of the code that holds on every desktop build checked (0.1.0.2208 and
+//! 0.1.0.2498): a log or redaction string only that code loads, who calls whom, and the shape of a
+//! function's opening. Nothing here is a byte pattern of one build.
+
+use crate::{
+    Found,
+    index::{Func, Index, Op, Step, Value},
+    one,
+};
+
+/// Logged by the wrapper that inflates one gateway frame and hands its text to the per-frame
+/// handler, when the `zstd-stream` decoder fails.
+const ZSTD_FAILED: &[u8] = b"gateway: zstd-stream failed";
+/// Logged by the function that encodes a background gateway command and sends it.
+const BACKGROUND_DROPPED: &[u8] = b"gateway: background request dropped";
+/// The redacted URL the connection's text sender logs; its only caller is `send_text`.
+const TOKEN_REDACTED: &[u8] = b"/d/token<token>";
+/// [`TOKEN_REDACTED`]'s two halves, which the Linux build's linker keeps apart (task 3.4.2).
+const TOKEN_PARTS: [&[u8]; 2] = [b"/d/token", b"<token>"];
+/// The per-frame handler is the wrapper's one large callee (7.5 KB and more on the builds seen).
+const FRAME_HANDLER_MIN: usize = 0x1000;
+
+/// x86-64 registers by `iced_x86` number.
+const RCX: u8 = 1;
+const RSI: u8 = 6;
+
+/// The register integer argument `index` arrives in on `ix`'s ABI (Win64 or System V).
+fn arg(ix: &Index<'_>, index: usize) -> Found<u8> {
+    ix.isa
+        .arg(index)
+        .ok_or_else(|| format!("{:?} has no argument register {index}", ix.isa))
+}
+
+/// The incoming gateway path: the inflater and the per-frame handler, both called by the wrapper
+/// that logs [`ZSTD_FAILED`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GatewayFrames {
+    /// Inflates one frame into its JSON text: the wrapper's first call.
+    pub inflate: usize,
+    /// The per-frame handler that delivers the text: the wrapper's one large callee.
+    pub frame: usize,
+}
+
+/// The one function loading `needle` at its start.
+fn loader_of<'ix>(ix: &'ix Index<'ix>, needle: &[u8], what: &str) -> Found<Func<'ix>> {
+    let anchors = ix.text(needle);
+    let mut loaders = Vec::new();
+    for at in anchors {
+        loaders.extend(ix.loaders(at..at + 1).iter().map(|func| func.start));
+    }
+    loaders.sort_unstable();
+    loaders.dedup();
+    ix.func(one(what, &loaders)?)
+}
+
+/// [`loader_of`] on `whole`, else the one function loading every one of `parts` at its start:
+/// a literal one binary keeps whole, another splits where its linker merged the pieces with
+/// other strings (the Linux build, task 3.4.2).
+fn loader_of_any<'ix>(
+    ix: &'ix Index<'ix>,
+    whole: &[u8],
+    parts: &[&[u8]],
+    what: &str,
+) -> Found<Func<'ix>> {
+    let whole = match loader_of(ix, whole, what) {
+        Ok(func) => return Ok(func),
+        Err(why) => why,
+    };
+    let mut common: Option<Vec<usize>> = None;
+    for part in parts {
+        let mut loaders = ix
+            .text(part)
+            .into_iter()
+            .flat_map(|at| {
+                ix.loaders(at..at + 1)
+                    .iter()
+                    .map(|f| f.start)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        loaders.sort_unstable();
+        loaders.dedup();
+        common = Some(match common {
+            None => loaders,
+            Some(mut kept) => {
+                kept.retain(|start| loaders.binary_search(start).is_ok());
+                kept
+            }
+        });
+    }
+    match one(what, &common.unwrap_or_default()) {
+        Ok(start) => ix.func(start),
+        Err(parts) => Err(format!("{whole}; in parts: {parts}")),
+    }
+}
+
+/// Distinct callees of `func` that are functions, in call order.
+fn callees(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
+    let mut seen = Vec::new();
+    for callee in func.calls() {
+        if ix.image.is_function(callee) && !seen.contains(&callee) {
+            seen.push(callee);
+        }
+    }
+    seen
+}
+
+pub fn gateway_frames(ix: &Index<'_>) -> Found<GatewayFrames> {
+    let wrapper = loader_of(ix, ZSTD_FAILED, "zstd-stream wrapper")?;
+    let called = callees(ix, &wrapper);
+    let inflate = *called
+        .first()
+        .ok_or_else(|| format!("{wrapper:?} calls nothing"))?;
+    let big = called
+        .iter()
+        .copied()
+        .filter(|&callee| ix.func(callee).is_ok_and(|f| f.size() >= FRAME_HANDLER_MIN))
+        .collect::<Vec<_>>();
+    let frame = one("per-frame handler", &big)?;
+    if frame == inflate {
+        return Err(format!("{inflate:#x} is both the inflater and the handler"));
+    }
+    if ix.func(inflate)?.callers().len() != 1 {
+        return Err(format!("inflater {inflate:#x} has other callers"));
+    }
+    Ok(GatewayFrames { inflate, frame })
+}
+
+/// The outgoing frame encoder: the first call of the function that logs [`BACKGROUND_DROPPED`],
+/// which calls it on both of its paths.
+pub fn gateway_send(ix: &Index<'_>) -> Found<usize> {
+    let sender = loader_of(ix, BACKGROUND_DROPPED, "background request sender")?;
+    let calls = sender
+        .calls()
+        .into_iter()
+        .filter(|&callee| ix.image.is_function(callee))
+        .collect::<Vec<_>>();
+    let encoder = *calls
+        .first()
+        .ok_or_else(|| format!("{sender:?} calls nothing"))?;
+    if calls.iter().filter(|&&callee| callee == encoder).count() >= 2 {
+        return Ok(encoder);
+    }
+    // 2.0.x queues the typed command and encodes it later: the encoder is then called from the
+    // connection loop that also calls the sender, and is the one callee of it that starts the
+    // frame with the `"op"` key.
+    let mut found = sender
+        .callers()
+        .iter()
+        .flat_map(Func::calls)
+        .filter(|&callee| ix.image.is_function(callee))
+        .collect::<Vec<_>>();
+    found.sort_unstable();
+    found.dedup();
+    found.retain(|&callee| ix.func(callee).is_ok_and(|func| writes_op_key(&func)));
+    one("gateway frame encoder", &found)
+        .map_err(|why| format!("{sender:?} calls {encoder:#x} only once; {why}"))
+}
+
+/// Whether `func` stores the two bytes `op` (the frame's first key) as a 16-bit immediate.
+fn writes_op_key(func: &Func<'_>) -> bool {
+    func.steps().iter().any(|step| {
+        matches!(
+            step.op,
+            Op::Store {
+                value: Value::Imm(0x706f),
+                size: 2,
+                ..
+            }
+        )
+    })
+}
+
+/// The connection loop's `send_text`: the only caller of the text sender that logs the redacted
+/// [`TOKEN_REDACTED`] URL.
+pub fn gateway_send_text(ix: &Index<'_>) -> Found<usize> {
+    let sender = loader_of_any(ix, TOKEN_REDACTED, &TOKEN_PARTS, "redacted token sender")?;
+    let callers = sender
+        .callers()
+        .iter()
+        .map(|func| func.start)
+        .collect::<Vec<_>>();
+    one("send_text", &callers)
+}
+
+/// What asking a window for one more frame needs (task 2.4.9's motion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FrameRequests {
+    /// `frame_schedule(window, word)`: boxes a 16-byte closure and pushes it on the window's
+    /// next-frame list.
+    pub schedule: usize,
+    /// Offset in a `Window` of its next-frame callbacks, as `schedule` reads it.
+    pub callbacks: usize,
+    /// The closure's vtable: drop, size `0x10`, align 8, `call_once`.
+    pub closure_vtable: usize,
+    /// `App::notify(app, index, version)`.
+    pub notify: usize,
+}
+
+/// The `Window` field `steps` reads through the window argument and then checks for a borrow
+/// (`cmp qword [list + 0x10], 0`): `mov rsi, rcx; …; mov r, [rsi + disp]; cmp [r + 0x10], 0` on
+/// Win64. On System V the window arrives in `rdi` and is read through `rdi` or a copy of it.
+fn callbacks_read(steps: &[Step], win64: bool) -> Option<usize> {
+    const RDI: u8 = 7;
+    let mut window = Vec::new();
+    if win64 {
+        if steps
+            .iter()
+            .any(|step| step.op == Op::Move { dst: RSI, src: RCX })
+        {
+            window.push(RSI);
+        }
+    } else {
+        window.push(RDI);
+        window.extend(steps.iter().filter_map(|step| match step.op {
+            Op::Move { dst, src: RDI } => Some(dst),
+            _ => None,
+        }));
+    }
+    if window.is_empty() {
+        return None;
+    }
+    steps
+        .windows(2)
+        .find_map(|pair| match (pair[0].op, pair[1].op) {
+            (
+                Op::Load {
+                    reg,
+                    base: from,
+                    offset,
+                    size: 8,
+                },
+                Op::CmpMem {
+                    base,
+                    offset: 0x10,
+                    size: 8,
+                    value: 0,
+                },
+            ) if base == reg && window.contains(&from) && offset >= 0x1000 => {
+                usize::try_from(offset).ok()
+            }
+            _ => None,
+        })
+}
+
+/// `frame_schedule`: of the siblings that read the window's next-frame list, the one that
+/// allocates its closure as `alloc(0x10, 8)` through the host allocator `alloc` and fills it with
+/// a word and a `u32`. `App::notify` is
+/// then the callee of the closure's `call_once`'s second callee that reshuffles its two `u32`
+/// arguments (`mov r9d, r8d; mov r8d, edx`).
+pub fn frame_requests(ix: &Index<'_>, alloc: usize) -> Found<FrameRequests> {
+    const HEAD: usize = 40;
+    let (size_reg, align_reg) = (arg(ix, 0)?, arg(ix, 1)?);
+    let win64 = matches!(ix.isa, crate::index::Isa::X86_64 { win64: true });
+    let mut found = Vec::new();
+    for site in ix.call_sites(alloc) {
+        let Some(func) = ix.function(site) else {
+            continue;
+        };
+        if site - func.start > 0x80 {
+            continue;
+        }
+        let head = func.head(HEAD);
+        let Some(at) = head.iter().position(|step| step.at == site) else {
+            continue;
+        };
+        let sized = head[..at].iter().rev().take(3).any(|step| {
+            step.op
+                == Op::Imm {
+                    reg: size_reg,
+                    value: 0x10,
+                }
+        }) && head[..at].iter().rev().take(3).any(|step| {
+            step.op
+                == Op::Imm {
+                    reg: align_reg,
+                    value: 8,
+                }
+        });
+        // The closure is `(u64, u32)`: its `u32` goes to `[box + 8]` right after the
+        // allocation. A sibling boxing a 16-byte copy (`movups`) is another closure (Linux).
+        let fills_u32 = head[at + 1..].iter().take(6).any(|step| {
+            matches!(
+                step.op,
+                Op::Store {
+                    offset: 8,
+                    size: 4,
+                    ..
+                }
+            )
+        });
+        if let (true, true, Some(callbacks)) =
+            (sized, fills_u32, callbacks_read(&head[..at], win64))
+        {
+            found.push((func.start, callbacks));
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    let (schedule, callbacks) = one("frame_schedule", &found).map_err(|why| {
+        let at = found
+            .iter()
+            .map(|(start, callbacks)| format!("{start:#x} (+{callbacks:#x})"))
+            .collect::<Vec<_>>();
+        format!("{why}: {}", at.join(", "))
+    })?;
+    let image = ix.image;
+    let vtables = ix
+        .func(schedule)?
+        .loads()
+        .into_iter()
+        .filter(|&vtable| {
+            let read = |at: usize| image.read_usize(vtable.checked_add(at)?);
+            read(8) == Some(0x10)
+                && read(16) == Some(8)
+                && read(24).is_some_and(|call| image.is_function(call))
+        })
+        .collect::<Vec<_>>();
+    let mut vtables = vtables;
+    vtables.sort_unstable();
+    vtables.dedup();
+    let closure_vtable = one("frame closure vtable", &vtables)?;
+    let call_once = image
+        .read_usize(closure_vtable + 24)
+        .ok_or("closure vtable unreadable")?;
+    let call_once = ix.func(call_once)?;
+    let outer = *callees(ix, &call_once)
+        .get(1)
+        .ok_or_else(|| format!("call_once {call_once:?} makes no second call"))?;
+    let outer = ix.func(outer)?;
+    // `App::notify(app, index, version)` moves its `u32`s one register on: `mov r9d, r8d;
+    // mov r8d, edx` on Win64, `mov ecx, edx; mov edx, esi` on System V.
+    let (index, version, third) = (arg(ix, 1)?, arg(ix, 2)?, arg(ix, 3)?);
+    let notifies = callees(ix, &outer)
+        .into_iter()
+        .filter(|&callee| {
+            ix.func(callee).is_ok_and(|func| {
+                let head = func.head(HEAD_NOTIFY);
+                let reshuffles = head.windows(2).any(|pair| {
+                    pair[0].op
+                        == Op::Move {
+                            dst: third,
+                            src: version,
+                        }
+                        && pair[1].op
+                            == Op::Move {
+                                dst: version,
+                                src: index,
+                            }
+                });
+                reshuffles || spills_ids(&head, index)
+            })
+        })
+        .collect::<Vec<_>>();
+    // On System V the shuffle also opens unrelated panic helpers the closure calls, so only the
+    // call fed from the `(index, version)` pairs counts.
+    let notifies = if win64 {
+        notifies
+    } else {
+        sysv_notify(ix, &outer, index, version)
+    };
+    let notify = one("App::notify", &notifies)?;
+    Ok(FrameRequests {
+        schedule,
+        callbacks,
+        closure_vtable,
+        notify,
+    })
+}
+
+/// `App::notify` as the Linux build calls it: in a loop over `(index, version)` pairs, `mov esi,
+/// [p]; mov edx, [p + 4]` and a call, either direct or through a register the function loaded
+/// from the GOT before the loop (`mov rbp, [rip + slot]; …; call rbp`).
+fn sysv_notify(ix: &Index<'_>, outer: &Func<'_>, index: u8, version: u8) -> Vec<usize> {
+    let steps = outer.steps();
+    let mut found = Vec::new();
+    for (at, pair) in steps.windows(2).enumerate() {
+        let (
+            Op::Load {
+                reg: first,
+                base,
+                offset: 0,
+                size: 4,
+            },
+            Op::Load {
+                reg: second,
+                base: other,
+                offset: 4,
+                size: 4,
+            },
+        ) = (pair[0].op, pair[1].op)
+        else {
+            continue;
+        };
+        if first != index || second != version || base != other {
+            continue;
+        }
+        let Some(call) = steps[at + 2..]
+            .iter()
+            .take(3)
+            .find(|step| matches!(step.op, Op::Call(_) | Op::Other) && ix.image.is_code(step.at))
+        else {
+            continue;
+        };
+        let target = match call.op {
+            Op::Call(target) => Some(target),
+            // The register call reads its target from the last GOT slot the function loaded.
+            _ => steps[..at].iter().rev().find_map(|step| match step.op {
+                Op::Global {
+                    target,
+                    store: false,
+                } => ix.image.read_usize(target),
+                _ => None,
+            }),
+        };
+        if let Some(target) = target.filter(|&target| ix.image.is_function(target)) {
+            found.push(target);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The steps `App::notify` is told by from its head.
+const HEAD_NOTIFY: usize = 20;
+
+/// Whether `head` stores the `u32` in `index` (`edx` on Win64, `esi` on System V) and another
+/// `u32` right after it in one frame: `App::notify`'s entity index and version. 2.0.3 no longer
+/// reshuffles them into `r8d` and `r9d` first, but still spills both.
+fn spills_ids(head: &[crate::index::Step], index: u8) -> bool {
+    head.iter().any(|step| {
+        let Op::Store {
+            value: crate::index::Value::Reg(reg),
+            base,
+            offset,
+            size: 4,
+        } = step.op
+        else {
+            return false;
+        };
+        if reg != index {
+            return false;
+        }
+        head.iter().any(|other| {
+            matches!(other.op, Op::Store {
+                value: crate::index::Value::Reg(value),
+                base: b,
+                offset: next,
+                size: 4,
+            } if b == base && next == offset + 4 && value != index)
+        })
+    })
+}
+
+/// The literal `ClientState`'s `Serialize` impl loads: the struct name, then its first field.
+const CLIENT_STATE: &[u8] = b"ClientStateguild_versions";
+/// [`CLIENT_STATE`]'s two halves, apart in the Linux build (task 3.4.2).
+const CLIENT_STATE_PARTS: [&[u8]; 2] = [b"ClientState", b"guild_versions"];
+
+/// The `ClientState` serializer `IDENTIFY`'s builder calls: the only function loading the literal
+/// that starts with the struct's name and its first field, or both halves where they are apart.
+pub fn client_state(ix: &Index<'_>) -> Found<usize> {
+    loader_of_any(
+        ix,
+        CLIENT_STATE,
+        &CLIENT_STATE_PARTS,
+        "ClientState serializer",
+    )
+    .map(|func| func.start)
+}
+
+/// `bytes`'s static `Bytes` vtable, `[clone, to_vec, to_mut, is_unique, drop]`: the one whose
+/// `clone` loads the vtable itself (a static `Bytes` clones into another static one), whose
+/// `is_unique` is `xor eax, eax; ret` and whose `drop` is a bare `ret`. The shared and promotable
+/// vtables' `drop`s free memory; nothing else has this shape.
+pub fn bytes_static(ix: &Index<'_>) -> Found<usize> {
+    let image = ix.image;
+    let starts_with = |addr: usize, code: &[u8]| {
+        image
+            .read(addr, code.len())
+            .is_some_and(|bytes| bytes == code)
+    };
+    // `clone` is a leaf without unwind data, so the index has not decoded it: its first
+    // instructions are read here, and one of them must load the vtable.
+    let loads_itself = |clone: usize, vtable: usize| {
+        image.read(clone, 0x20).is_some_and(|code| {
+            crate::x86::disasm(code, clone, 8)
+                .iter()
+                .any(|line| line.target == Some(vtable))
+        })
+    };
+    let mut found = Vec::new();
+    for seg in image.segments.iter().filter(|seg| !seg.executable) {
+        let words = seg.bytes.len() / 8;
+        for i in 0..words.saturating_sub(4) {
+            let vtable = seg.addr + i * 8;
+            let read = |at: usize| image.read_usize(vtable + at);
+            let (Some(drop), Some(is_unique)) = (read(32), read(24)) else {
+                continue;
+            };
+            if !(image.is_code(drop)
+                && starts_with(drop, &[0xC3])
+                && starts_with(is_unique, &[0x31, 0xC0, 0xC3]))
+            {
+                continue;
+            }
+            let fns = [read(0), read(8), read(16)];
+            if fns.iter().all(|f| f.is_some_and(|f| image.is_code(f)))
+                && fns[0].is_some_and(|clone| loads_itself(clone, vtable))
+            {
+                found.push(vtable);
+            }
+        }
+    }
+    one("static Bytes vtable", &found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{DataHits, Format, Image, Pdata, Segment};
+    use crate::index::Isa;
+    use std::borrow::Cow;
+
+    const BASE: usize = 0x1_4000_0000;
+    const TEXT: usize = BASE + 0x1000;
+    const RDATA: usize = BASE + 0x8000;
+    const PDATA: usize = BASE + 0x9000;
+
+    /// A made-up Win64 image: `functions` laid out in `.text` at their RVAs, the anchor strings in
+    /// `.rdata`, and a `.pdata` entry per function.
+    struct Mock {
+        text: Vec<u8>,
+        rdata: Vec<u8>,
+        funcs: Vec<(usize, usize)>,
+    }
+
+    impl Mock {
+        fn new() -> Mock {
+            Mock {
+                text: vec![0xCC; 0x6000],
+                rdata: vec![0; 0x400],
+                funcs: Vec::new(),
+            }
+        }
+
+        /// A string in `.rdata`; its address.
+        fn string(&mut self, at: usize, s: &[u8]) -> usize {
+            self.rdata[at..at + s.len()].copy_from_slice(s);
+            RDATA + at
+        }
+
+        /// A function at `addr` made of `code`, padded with `nop`s to `size` and ending in `ret`.
+        fn func(&mut self, addr: usize, size: usize, code: &[Insn]) {
+            let mut bytes = Vec::new();
+            for insn in code {
+                let ip = addr + bytes.len();
+                match *insn {
+                    Insn::Call(to) => {
+                        bytes.push(0xE8);
+                        bytes.extend(rel32(ip + 5, to));
+                    }
+                    Insn::LeaRdx(to) => {
+                        bytes.extend([0x48, 0x8D, 0x15]);
+                        bytes.extend(rel32(ip + 7, to));
+                    }
+                    Insn::MovRbpRip(slot) => {
+                        bytes.extend([0x48, 0x8B, 0x2D]);
+                        bytes.extend(rel32(ip + 7, slot));
+                    }
+                    Insn::Raw(raw) => bytes.extend_from_slice(raw),
+                }
+            }
+            bytes.resize(size - 1, 0x90);
+            bytes.push(0xC3);
+            let at = addr - TEXT;
+            self.text[at..at + size].copy_from_slice(&bytes);
+            self.funcs.push((addr, addr + size));
+        }
+
+        fn image(&self) -> Image<'_> {
+            let mut funcs = self.funcs.clone();
+            funcs.sort_unstable();
+            let mut pdata = Vec::new();
+            for (start, end) in funcs {
+                pdata.extend(((start - BASE) as u32).to_le_bytes());
+                pdata.extend(((end - BASE) as u32).to_le_bytes());
+                pdata.extend(0u32.to_le_bytes());
+            }
+            let len = pdata.len();
+            let seg = |addr, bytes: Vec<u8>, executable| Segment {
+                addr,
+                bytes: Cow::Owned(bytes),
+                executable,
+                writable: false,
+            };
+            Image {
+                path: "mock.exe".into(),
+                format: Format::Pe,
+                build_id: None,
+                segments: vec![
+                    seg(TEXT, self.text.clone(), true),
+                    seg(RDATA, self.rdata.clone(), false),
+                    seg(PDATA, pdata, false),
+                ],
+                eh_frame_hdr: None,
+                arm_exidx: None,
+                pdata: Pdata::new(0x8664, BASE, PDATA, len),
+                pointer_width: 8,
+                function_starts: None,
+                data_hits: DataHits::default(),
+            }
+        }
+    }
+
+    impl Mock {
+        /// The same functions as a Linux build has them: an ELF whose functions come from
+        /// `.eh_frame_hdr` (task 3.4.2).
+        fn elf_image(&self) -> Image<'_> {
+            const EH: usize = BASE + 0xA000;
+            let funcs = self
+                .funcs
+                .iter()
+                .map(|&(start, end)| (start, end, None))
+                .collect::<Vec<_>>();
+            let seg = |addr, bytes: Vec<u8>, executable| Segment {
+                addr,
+                bytes: Cow::Owned(bytes),
+                executable,
+                writable: false,
+            };
+            Image {
+                path: "discord-phoenix".into(),
+                format: Format::Elf,
+                build_id: None,
+                segments: vec![
+                    seg(TEXT, self.text.clone(), true),
+                    seg(RDATA, self.rdata.clone(), false),
+                    seg(EH, crate::image::test_eh_frame(EH, &funcs), false),
+                ],
+                eh_frame_hdr: Some(EH),
+                arm_exidx: None,
+                pdata: None,
+                pointer_width: 8,
+                function_starts: None,
+                data_hits: DataHits::default(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Insn {
+        Call(usize),
+        LeaRdx(usize),
+        /// `mov rbp, [rip + slot]`: a GOT load.
+        MovRbpRip(usize),
+        Raw(&'static [u8]),
+    }
+
+    fn rel32(next: usize, to: usize) -> [u8; 4] {
+        i32::try_from(to as isize - next as isize)
+            .unwrap()
+            .to_le_bytes()
+    }
+
+    /// The gateway's shapes as both checked builds have them, at made-up addresses.
+    fn gateway() -> Mock {
+        let mut m = Mock::new();
+        let zstd = m.string(0x00, b"gateway: zstd-stream failed; reconnecting");
+        let dropped = m.string(0x40, b"gateway: background request dropped");
+        let token = m.string(0x80, b"/d/token<token>");
+        let (wrapper, inflate, handler) = (TEXT, TEXT + 0x100, TEXT + 0x1000);
+        m.func(
+            wrapper,
+            0x40,
+            &[Insn::Call(inflate), Insn::LeaRdx(zstd), Insn::Call(handler)],
+        );
+        m.func(inflate, 0x20, &[]);
+        m.func(handler, 0x1200, &[]);
+        let (sender, encoder) = (TEXT + 0x200, TEXT + 0x300);
+        m.func(
+            sender,
+            0x40,
+            &[
+                Insn::Call(encoder),
+                Insn::LeaRdx(dropped),
+                Insn::Call(encoder),
+            ],
+        );
+        m.func(encoder, 0x20, &[]);
+        let (send_text, text_sender) = (TEXT + 0x400, TEXT + 0x500);
+        m.func(send_text, 0x20, &[Insn::Call(text_sender)]);
+        m.func(text_sender, 0x20, &[Insn::LeaRdx(token)]);
+        m
+    }
+
+    #[test]
+    fn the_gateway_targets_are_found_by_their_strings_and_calls() {
+        let m = gateway();
+        let image = m.image();
+        let ix = Index::new(&image, Isa::X86_64 { win64: true });
+        assert_eq!(
+            gateway_frames(&ix),
+            Ok(GatewayFrames {
+                inflate: TEXT + 0x100,
+                frame: TEXT + 0x1000,
+            })
+        );
+        assert_eq!(gateway_send(&ix), Ok(TEXT + 0x300));
+        assert_eq!(gateway_send_text(&ix), Ok(TEXT + 0x400));
+    }
+
+    #[test]
+    fn a_second_caller_or_a_missing_anchor_is_a_miss_not_a_guess() {
+        let mut m = gateway();
+        // Another caller of the text sender: `send_text` is no longer the only one.
+        m.func(TEXT + 0x600, 0x20, &[Insn::Call(TEXT + 0x500)]);
+        // The encoder called only once.
+        m.func(
+            TEXT + 0x200,
+            0x40,
+            &[Insn::Call(TEXT + 0x300), Insn::LeaRdx(RDATA + 0x40)],
+        );
+        let image = m.image();
+        let ix = Index::new(&image, Isa::X86_64 { win64: true });
+        assert!(gateway_send_text(&ix).is_err());
+        assert!(gateway_send(&ix).is_err());
+        let empty = Mock::new();
+        let image = empty.image();
+        let ix = Index::new(&image, Isa::X86_64 { win64: true });
+        assert!(gateway_frames(&ix).is_err());
+    }
+
+    /// `frame_schedule` and its siblings, the closure's `call_once` and `App::notify`, shaped as on
+    /// both checked builds.
+    #[test]
+    fn frame_requests_follow_the_closure_to_app_notify() {
+        const MOV_RSI_RCX: &[u8] = &[0x48, 0x89, 0xCE];
+        // mov r14, [rsi + 0x3558]; cmp qword [r14 + 0x10], 0
+        const LIST: &[u8] = &[
+            0x4C, 0x8B, 0xB6, 0x58, 0x35, 0x00, 0x00, 0x49, 0x83, 0x7E, 0x10, 0x00,
+        ];
+        const SIZE_16: &[u8] = &[0xB9, 0x10, 0x00, 0x00, 0x00, 0xBA, 0x08, 0x00, 0x00, 0x00];
+        const SIZE_32: &[u8] = &[0xB9, 0x20, 0x00, 0x00, 0x00, 0xBA, 0x08, 0x00, 0x00, 0x00];
+        // mov r9d, r8d; mov r8d, edx
+        const SHUFFLE: &[u8] = &[0x45, 0x89, 0xC1, 0x41, 0x89, 0xD0];
+        // mov [rax], rdi; mov dword [rax + 8], ebx: the `(u64, u32)` closure.
+        const FILL: &[u8] = &[0x48, 0x89, 0x38, 0x89, 0x58, 0x08];
+        let mut m = Mock::new();
+        let alloc = TEXT + 0x100;
+        let (schedule, sibling) = (TEXT + 0x200, TEXT + 0x300);
+        let (call_once, first, outer) = (TEXT + 0x400, TEXT + 0x480, TEXT + 0x500);
+        let (other, notify) = (TEXT + 0x600, TEXT + 0x700);
+        let vtable = RDATA + 0x100;
+        for (i, word) in [0, 0x10, 8, call_once].into_iter().enumerate() {
+            let at = 0x100 + 8 * i;
+            m.rdata[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        m.func(alloc, 0x20, &[]);
+        m.func(
+            schedule,
+            0x60,
+            &[
+                Insn::Raw(MOV_RSI_RCX),
+                Insn::Raw(LIST),
+                Insn::Raw(SIZE_16),
+                Insn::Call(alloc),
+                Insn::Raw(FILL),
+                Insn::LeaRdx(vtable),
+            ],
+        );
+        // A sibling boxing a bigger closure: not the one.
+        m.func(
+            sibling,
+            0x60,
+            &[
+                Insn::Raw(MOV_RSI_RCX),
+                Insn::Raw(LIST),
+                Insn::Raw(SIZE_32),
+                Insn::Call(alloc),
+            ],
+        );
+        m.func(call_once, 0x40, &[Insn::Call(first), Insn::Call(outer)]);
+        m.func(first, 0x20, &[]);
+        m.func(outer, 0x40, &[Insn::Call(other), Insn::Call(notify)]);
+        m.func(other, 0x20, &[]);
+        m.func(notify, 0x40, &[Insn::Raw(SHUFFLE)]);
+        let image = m.image();
+        let ix = Index::new(&image, Isa::X86_64 { win64: true });
+        assert_eq!(
+            frame_requests(&ix, alloc),
+            Ok(FrameRequests {
+                schedule,
+                callbacks: 0x3558,
+                closure_vtable: vtable,
+                notify,
+            })
+        );
+        // Without the allocator's call shape nothing is picked.
+        assert!(frame_requests(&ix, other).is_err());
+    }
+
+    /// The static `Bytes` vtable by its self-loading `clone`, its `false` `is_unique` and its empty
+    /// `drop`; the `ClientState` serializer by its literal.
+    #[test]
+    fn the_static_bytes_vtable_and_the_client_state_serializer() {
+        let mut m = Mock::new();
+        let (clone, other, is_unique, drop, shared_drop) = (
+            TEXT + 0x100,
+            TEXT + 0x140,
+            TEXT + 0x180,
+            TEXT + 0x1a0,
+            TEXT + 0x1c0,
+        );
+        let (vtable, shared) = (RDATA + 0x200, RDATA + 0x240);
+        // clone: lea rcx, [vtable]; ret (a leaf: no `.pdata` entry).
+        let mut code = vec![0x48, 0x8D, 0x0D];
+        code.extend(rel32(clone + 7, vtable));
+        code.push(0xC3);
+        m.text[clone - TEXT..clone - TEXT + code.len()].copy_from_slice(&code);
+        m.text[other - TEXT] = 0xC3;
+        m.text[is_unique - TEXT..is_unique - TEXT + 3].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        m.text[drop - TEXT] = 0xC3;
+        // A shared vtable: its `drop` does work.
+        m.text[shared_drop - TEXT..shared_drop - TEXT + 2].copy_from_slice(&[0x90, 0xC3]);
+        for (at, words) in [
+            (0x200, [clone, other, other, is_unique, drop]),
+            (0x240, [other, other, other, is_unique, shared_drop]),
+        ] {
+            for (i, w) in words.into_iter().enumerate() {
+                m.rdata[at + 8 * i..at + 8 * i + 8].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let literal = m.string(0x300, b"ClientStateguild_versionshighest_last_message_id");
+        m.func(TEXT + 0x400, 0x40, &[Insn::LeaRdx(literal)]);
+        let image = m.image();
+        let ix = Index::new(&image, Isa::X86_64 { win64: true });
+        assert_eq!(bytes_static(&ix), Ok(vtable));
+        assert_ne!(bytes_static(&ix), Ok(shared));
+        assert_eq!(client_state(&ix), Ok(TEXT + 0x400));
+    }
+
+    /// The Linux build's shapes (task 3.4.2): the redacted URL and `ClientState`'s name split from
+    /// what follows them, `frame_schedule` taking System V's registers, and `App::notify` called
+    /// through a register loaded from the GOT inside the `(index, version)` loop, past a panic
+    /// helper that shuffles its arguments the same way.
+    #[test]
+    fn the_linux_build_s_transport_targets() {
+        // mov rbx, rdi; mov r12, [rbx + 0x3850]; cmp qword [r12 + 0x10], 0
+        const LIST: &[u8] = &[
+            0x48, 0x89, 0xFB, 0x4C, 0x8B, 0xA3, 0x50, 0x38, 0x00, 0x00, 0x49, 0x83, 0x7C, 0x24,
+            0x10, 0x00,
+        ];
+        // mov edi, 0x10; mov esi, 8
+        const SIZE_16: &[u8] = &[0xBF, 0x10, 0x00, 0x00, 0x00, 0xBE, 0x08, 0x00, 0x00, 0x00];
+        // mov [rax], r15; mov dword [rax + 8], ebp
+        const FILL: &[u8] = &[0x4C, 0x89, 0x38, 0x89, 0x68, 0x08];
+        // mov esi, [r15]; mov edx, [r15 + 4]; mov rdi, rbx; call rbp
+        const PAIR_CALL: &[u8] = &[
+            0x41, 0x8B, 0x37, 0x41, 0x8B, 0x57, 0x04, 0x48, 0x89, 0xDF, 0xFF, 0xD5,
+        ];
+        // mov ecx, edx; mov edx, esi
+        const SHUFFLE: &[u8] = &[0x89, 0xD1, 0x89, 0xF2];
+        let mut m = Mock::new();
+        let token = m.string(0x00, b"/d/tokensku_name");
+        let redacted = m.string(0x20, b"<token>event");
+        let client = m.string(0x40, b"ClientStatePresenceUpdate");
+        let field = m.string(0x60, b"guild_versionschannel_stubs");
+        let (send_text, text_sender, serializer) = (TEXT + 0x400, TEXT + 0x500, TEXT + 0x580);
+        m.func(send_text, 0x20, &[Insn::Call(text_sender)]);
+        m.func(
+            text_sender,
+            0x40,
+            &[Insn::LeaRdx(token), Insn::LeaRdx(redacted)],
+        );
+        m.func(
+            serializer,
+            0x40,
+            &[Insn::LeaRdx(client), Insn::LeaRdx(field)],
+        );
+
+        let alloc = TEXT + 0x100;
+        let schedule = TEXT + 0x200;
+        let (call_once, first, outer) = (TEXT + 0x600, TEXT + 0x680, TEXT + 0x700);
+        let (panicky, notify) = (TEXT + 0x800, TEXT + 0x900);
+        let vtable = RDATA + 0x100;
+        let got = RDATA + 0x200;
+        for (i, word) in [0, 0x10, 8, call_once].into_iter().enumerate() {
+            let at = 0x100 + 8 * i;
+            m.rdata[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        m.rdata[0x200..0x208].copy_from_slice(&notify.to_le_bytes());
+        m.func(alloc, 0x20, &[]);
+        m.func(
+            schedule,
+            0x80,
+            &[
+                Insn::Raw(LIST),
+                Insn::Raw(SIZE_16),
+                Insn::Call(alloc),
+                Insn::Raw(FILL),
+                Insn::LeaRdx(vtable),
+            ],
+        );
+        m.func(call_once, 0x40, &[Insn::Call(first), Insn::Call(outer)]);
+        m.func(first, 0x20, &[]);
+        m.func(
+            outer,
+            0x80,
+            &[
+                Insn::MovRbpRip(got),
+                Insn::Raw(PAIR_CALL),
+                Insn::Call(panicky),
+            ],
+        );
+        m.func(panicky, 0x40, &[Insn::Raw(SHUFFLE)]);
+        m.func(notify, 0x40, &[]);
+
+        let image = m.elf_image();
+        let ix = Index::new(&image, Isa::X86_64 { win64: false });
+        assert_eq!(gateway_send_text(&ix), Ok(send_text));
+        assert_eq!(client_state(&ix), Ok(serializer));
+        assert_eq!(
+            frame_requests(&ix, alloc),
+            Ok(FrameRequests {
+                schedule,
+                callbacks: 0x3850,
+                closure_vtable: vtable,
+                notify,
+            })
+        );
+        // The same code read as Win64 finds none of it.
+        let ix = Index::new(&image, Isa::X86_64 { win64: true });
+        assert!(frame_requests(&ix, alloc).is_err());
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "aster-server-info"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+phoecord = { package = "phoecord-plugin-sdk", path = "../fork/crates/phoecord-plugin-sdk" }
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

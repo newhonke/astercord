@@ -1,0 +1,422 @@
+//! FakeDeafen: look muted and deafened to others while you still hear (Vencord userplugin: FakeDeafen).
+//!
+//! Ported from the owner's userplugin `FakeDeafen`
+//! (https://github.com/Nanda070/vencord-plugins/tree/main/plugins/FakeDeafen, GPL-3.0-or-later per
+//! the monorepo README, the files carry no header), modified for PhoeCord 2026-11-25.
+//!
+//! What the script does on the wire: while its switch is on, every outbound voice state update
+//! (gateway op 4) is copied and gets `self_mute = true` (setting `fakeMute`) and `self_deaf = true`
+//! (setting `fakeDeafen`) on top of whatever the client sent. Flipping the switch re-sends the
+//! current voice state (guild, channel, real mute, deafen and video state, `flags: 0`) so the
+//! change shows at once. Here the same rewrite is done on `Event::Send { op: 4 }`.
+//!
+//! Switching it on: `[plugins.fake_deafen] enabled = true` loads the plugin; the script's own
+//! switch (the account-area button and Ctrl+Shift+Q) is `/phoecord fakedeafen [on|off]` (no
+//! argument flips it) and starts off, like the script's `enabled = false`.
+//!
+//! Settings (`[plugins.fake_deafen]`, the script's names and defaults): `fakeMute` (`true`),
+//! `fakeDeafen` (`true`).
+//!
+//! The refresh the script sends the moment the switch flips is sent by the command at once
+//! (`emit_send` from a REST event goes out immediately). It carries your real state; the op 4
+//! handler below sees it like any other send and puts the fake on top while the switch is on.
+//!
+//! The switch is a 🕶
+//! icon in the chat bar next to the client's own, red while on, labelled by what a click does as
+//! its tooltip (`showButton = false` hides it); it is in no context menu. Vencord has it on the account panel, whose layout cannot be
+//! read on 0.1.0.2498.
+//!
+//! Not ported: the keybind and `enableKeybind`.
+
+use crate::commands::{Args, FnCmd, Subcommand};
+use crate::state::Shared;
+use phoecord_core::{
+    Event, EventKind, Host, Manifest, MenuEntry, MenuKind, Plugin, UiEvent, Val, Verdict,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+const PLUGIN_ID: &str = "fake_deafen";
+/// The chat bar button's entry id.
+pub const BUTTON: &str = "toggle";
+/// Gateway op 4: voice state update.
+const VOICE_STATE_UPDATE: i64 = 4;
+
+/// The last voice state the client itself sent (before any rewrite).
+struct Real {
+    guild_id: Val,
+    channel_id: Val,
+    self_mute: bool,
+    self_deaf: bool,
+    self_video: bool,
+}
+
+/// The switch, for the chat bar's button to read (the proxy tells a loader behind it).
+pub fn shared_on() -> Arc<AtomicBool> {
+    static SHARED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    SHARED.get_or_init(Arc::default).clone()
+}
+
+#[derive(Default)]
+struct State {
+    /// The script's `enabled`.
+    enabled: bool,
+    last: Option<Real>,
+}
+
+pub struct FakeDeafen {
+    manifest: Manifest,
+    state: Shared<State>,
+}
+
+impl FakeDeafen {
+    pub fn new() -> FakeDeafen {
+        FakeDeafen {
+            manifest: {
+                let mut m = Manifest::new(
+                    PLUGIN_ID,
+                    "FakeDeafen",
+                    env!("CARGO_PKG_VERSION"),
+                    "Fake deafen yourself",
+                );
+                m.authors = vec!["Cheterin Group".into()];
+                m.vencord = Some("FakeDeafen".into());
+                m.menu = vec![MenuEntry::new(BUTTON, "menu-on").in_menu(MenuKind::ChatBar)];
+                m
+            },
+            state: Shared::default(),
+        }
+    }
+
+    /// The `/phoecord fakedeafen` command, sharing this plugin's switch. Register it with
+    /// `Commands::with`.
+    pub fn command(&self) -> Box<dyn Subcommand> {
+        let state = self.state.clone();
+        FnCmd::new(
+            PLUGIN_ID,
+            "fakedeafen",
+            "Look deafened to others while you still hear",
+            move |host, args: &Args| {
+                let enabled = state.lock().enabled;
+                let want = match args
+                    .get("state")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    None | Some("") => !enabled,
+                    Some("on" | "true" | "1" | "yes") => true,
+                    Some("off" | "false" | "0" | "no") => false,
+                    Some(other) => {
+                        return host.t("fake_deafen-unknown-state", &[("state", other)]);
+                    }
+                };
+                switch(&state, host, want);
+                host.t(
+                    if want {
+                        "fake_deafen-on"
+                    } else {
+                        "fake_deafen-off"
+                    },
+                    &[],
+                )
+            },
+        )
+        .option("state", "on or off; leave empty to flip", false)
+        .boxed()
+    }
+}
+
+/// Sets the script's switch and sends the current voice state again, so it shows at once.
+fn switch(state: &Shared<State>, host: &mut dyn Host, want: bool) {
+    let refresh = {
+        let mut st = state.lock();
+        st.enabled = want;
+        // The script's `refresh_voice_state`; the Send handler adds the fake when on.
+        st.refresh_payload(&*host)
+    };
+    shared_on().store(want, Ordering::Relaxed);
+    host.log(if want { "switched on" } else { "switched off" });
+    if let Some(d) = refresh {
+        host.emit_send(VOICE_STATE_UPDATE, d);
+        host.log(if want {
+            "voice state updated to fake deafen"
+        } else {
+            "voice state updated to normal"
+        });
+    }
+}
+
+impl Default for FakeDeafen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn flag(host: &dyn Host, key: &str) -> bool {
+    host.setting(key).and_then(|v| v.as_bool()) != Some(false)
+}
+
+fn bool_at(d: &Val, key: &str) -> bool {
+    d.get(key).and_then(Val::as_bool) == Some(true)
+}
+
+/// The script's `hookedSend`: `self_mute` and `self_deaf` forced on. `true` if something changed.
+fn fake(host: &dyn Host, d: &mut Val) -> bool {
+    let mut changed = false;
+    for (setting, field) in [("fakeMute", "self_mute"), ("fakeDeafen", "self_deaf")] {
+        if flag(host, setting) && d.get(field) != Some(&Val::Bool(true)) {
+            d.set(field, Val::Bool(true));
+            changed = true;
+        }
+    }
+    changed
+}
+
+impl State {
+    fn remember(&mut self, d: &Val) {
+        self.last = Some(Real {
+            guild_id: d.get("guild_id").cloned().unwrap_or(Val::Null),
+            channel_id: d.get("channel_id").cloned().unwrap_or(Val::Null),
+            self_mute: bool_at(d, "self_mute"),
+            self_deaf: bool_at(d, "self_deaf"),
+            self_video: bool_at(d, "self_video"),
+        });
+    }
+
+    /// The script's `refresh_voice_state`: nothing when not in a voice channel.
+    fn refresh_payload(&self, host: &dyn Host) -> Option<Val> {
+        let last = self.last.as_ref()?;
+        if matches!(last.channel_id, Val::Null) {
+            return None;
+        }
+        let guild = last
+            .channel_id
+            .snowflake()
+            .and_then(|c| host.channel_guild(c))
+            .map(|g| Val::Str(g.to_string()))
+            .unwrap_or_else(|| last.guild_id.clone());
+        let mut d = Val::map();
+        d.set("guild_id", guild);
+        d.set("channel_id", last.channel_id.clone());
+        d.set("self_mute", Val::Bool(last.self_mute));
+        d.set("self_deaf", Val::Bool(last.self_deaf));
+        d.set("self_video", Val::Bool(last.self_video));
+        d.set("flags", Val::Int(0));
+        Some(d)
+    }
+}
+
+impl Plugin for FakeDeafen {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    fn wants(&self, event: &EventKind) -> bool {
+        match event {
+            EventKind::Send { op } => *op == VOICE_STATE_UPDATE,
+            EventKind::Ui { name } => *name == "chat_bar_action",
+            _ => false,
+        }
+    }
+
+    fn wants_gateway(&self) -> bool {
+        true
+    }
+
+    fn menu_label(&self, entry: &str) -> Option<&'static str> {
+        (entry == BUTTON && self.state.lock().enabled).then_some("menu-off")
+    }
+
+    fn on_event(&self, host: &mut dyn Host, event: Event<'_>) -> Verdict {
+        match event {
+            Event::Send {
+                op: VOICE_STATE_UPDATE,
+                payload,
+            } => {
+                let Some(d) = payload.get_mut("d") else {
+                    return Verdict::Pass;
+                };
+                if !matches!(d, Val::Map(_)) {
+                    return Verdict::Pass;
+                }
+                let mut st = self.state.lock();
+                st.remember(d);
+                let changed = st.enabled && fake(&*host, d);
+                if changed {
+                    Verdict::Changed
+                } else {
+                    Verdict::Pass
+                }
+            }
+            Event::Ui(UiEvent::ChatBarAction { entry: BUTTON }) => {
+                let want = !self.state.lock().enabled;
+                switch(&self.state, host, want);
+                Verdict::Pass
+            }
+            _ => Verdict::Pass,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{Rec, j};
+    use phoecord_plugin_runtime::{Chain, Outcome};
+
+    fn setup() -> (Chain, Box<dyn Subcommand>) {
+        let p = FakeDeafen::new();
+        let cmd = p.command();
+        (Chain::new(vec![Box::new(p)]), cmd)
+    }
+
+    fn args(state: Option<&str>) -> Args {
+        Args {
+            options: state
+                .map(|s| vec![("state".to_string(), s.to_string())])
+                .unwrap_or_default(),
+        }
+    }
+
+    fn op4(chain: &Chain, h: &mut Rec, json: &str) -> (Outcome, Val) {
+        let mut f = j(json);
+        let out = chain.send(h, 4, &mut f);
+        (out, f)
+    }
+
+    const REAL: &str = r#"{"op":4,"d":{"guild_id":"9","channel_id":"20","self_mute":false,"self_deaf":false,"self_video":false}}"#;
+
+    #[test]
+    fn off_by_default_and_nothing_changes() {
+        let (chain, _cmd) = setup();
+        let mut h = Rec::default();
+        let (out, f) = op4(&chain, &mut h, REAL);
+        assert_eq!(out, Outcome::Untouched);
+        assert_eq!(f, j(REAL));
+    }
+
+    #[test]
+    fn switched_on_it_forces_mute_and_deafen_on_the_wire() {
+        let (chain, cmd) = setup();
+        let mut h = Rec::default();
+        assert!(cmd.run(&mut h, &args(Some("on"))).contains("on"));
+        let (out, f) = op4(&chain, &mut h, REAL);
+        assert_eq!(out, Outcome::Changed);
+        assert_eq!(f.at(&["d", "self_mute"]), Some(&Val::Bool(true)));
+        assert_eq!(f.at(&["d", "self_deaf"]), Some(&Val::Bool(true)));
+        assert_eq!(f.str_at(&["d", "channel_id"]), Some("20"));
+        // Leaving voice is rewritten too, like the script (any op 4 with data).
+        let (out, f) = op4(
+            &chain,
+            &mut h,
+            r#"{"op":4,"d":{"guild_id":"9","channel_id":null}}"#,
+        );
+        assert_eq!(out, Outcome::Changed);
+        assert_eq!(f.at(&["d", "self_deaf"]), Some(&Val::Bool(true)));
+    }
+
+    #[test]
+    fn settings_pick_what_is_faked() {
+        let (chain, cmd) = setup();
+        let mut h = Rec::default()
+            .with("fakeMute", Val::Bool(false))
+            .with("fakeDeafen", Val::Bool(true));
+        cmd.run(&mut h, &args(Some("on")));
+        let (_, f) = op4(&chain, &mut h, REAL);
+        assert_eq!(f.at(&["d", "self_mute"]), Some(&Val::Bool(false)));
+        assert_eq!(f.at(&["d", "self_deaf"]), Some(&Val::Bool(true)));
+        let mut none = Rec::default()
+            .with("fakeMute", Val::Bool(false))
+            .with("fakeDeafen", Val::Bool(false));
+        let (out, _) = op4(&chain, &mut none, REAL);
+        assert_eq!(out, Outcome::Untouched);
+    }
+
+    #[test]
+    fn flipping_the_switch_sends_the_real_state_at_once_and_the_chain_fakes_it() {
+        let (chain, cmd) = setup();
+        let mut h = Rec::default();
+        // No voice channel known yet: nothing to refresh.
+        cmd.run(&mut h, &args(Some("on")));
+        assert!(h.sent.is_empty());
+        cmd.run(&mut h, &args(Some("off")));
+        op4(&chain, &mut h, REAL);
+        h.sent.clear();
+        // Flip on: the command itself queues the refresh, with the real state.
+        assert!(cmd.run(&mut h, &args(None)).contains("on"));
+        assert_eq!(h.sent.len(), 1);
+        let (op, d) = h.sent[0].clone();
+        assert_eq!(op, 4);
+        assert_eq!(d.str_at(&["channel_id"]), Some("20"));
+        assert_eq!(d.at(&["self_mute"]), Some(&Val::Bool(false)));
+        assert_eq!(d.at(&["flags"]), Some(&Val::Int(0)));
+        // The queued send passes the Send chain once, and that is what puts the fake on top.
+        let mut frame = j(r#"{"op":4,"d":{}}"#);
+        frame.set("d", d);
+        assert_eq!(chain.send(&mut h, 4, &mut frame), Outcome::Changed);
+        assert_eq!(frame.at(&["d", "self_mute"]), Some(&Val::Bool(true)));
+        assert_eq!(frame.at(&["d", "self_deaf"]), Some(&Val::Bool(true)));
+        assert_eq!(frame.str_at(&["d", "channel_id"]), Some("20"));
+        // Nothing is queued twice, and the fake did not become the remembered real state.
+        assert_eq!(h.sent.len(), 1);
+        cmd.run(&mut h, &args(None));
+        assert_eq!(h.sent.len(), 2);
+        assert_eq!(h.sent[1].1.at(&["self_deaf"]), Some(&Val::Bool(false)));
+        let mut off = j(r#"{"op":4,"d":{}}"#);
+        off.set("d", h.sent[1].1.clone());
+        assert_eq!(chain.send(&mut h, 4, &mut off), Outcome::Untouched);
+    }
+
+    #[test]
+    fn it_is_in_the_chat_bar_only_and_the_button_flips_it() {
+        let p = FakeDeafen::new();
+        assert!(
+            p.manifest()
+                .menu
+                .iter()
+                .all(|e| e.menu == MenuKind::ChatBar),
+            "no context menu entry"
+        );
+        let (chain, _cmd) = setup();
+        let mut h = Rec::default();
+        op4(&chain, &mut h, REAL);
+        let flip = |h: &mut Rec| {
+            let event = UiEvent::ChatBarAction { entry: BUTTON };
+            assert!(chain.ui_to(h, PLUGIN_ID, event).is_some());
+        };
+        flip(&mut h);
+        assert_eq!(chain.menu_label(PLUGIN_ID, BUTTON), Some("menu-off"));
+        assert_eq!(op4(&chain, &mut h, REAL).0, Outcome::Changed);
+        flip(&mut h);
+        assert_eq!(op4(&chain, &mut h, REAL).0, Outcome::Untouched);
+    }
+
+    #[test]
+    fn its_own_catalogs_have_every_menu_label() {
+        // Strings are looked up per plugin: the command's live in `commands.ftl`, not here.
+        for ftl in [
+            include_str!("../i18n/en/fake_deafen.ftl"),
+            include_str!("../i18n/ru/fake_deafen.ftl"),
+        ] {
+            for key in ["menu-on", "menu-off"] {
+                assert!(
+                    ftl.lines().any(|l| l.starts_with(&format!("{key} = "))),
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_frames_and_bad_state_do_not_panic() {
+        let (chain, cmd) = setup();
+        let mut h = Rec::default();
+        cmd.run(&mut h, &args(Some("on")));
+        for f in [r#"{"op":4}"#, r#"{"op":4,"d":null}"#, r#"{"op":4,"d":5}"#] {
+            assert_eq!(op4(&chain, &mut h, f).0, Outcome::Untouched);
+        }
+        assert!(cmd.run(&mut h, &args(Some("maybe"))).contains("maybe"));
+        h.plugins.insert(PLUGIN_ID.into(), false);
+        assert!(cmd.run(&mut h, &args(None)).contains("is off"));
+    }
+}

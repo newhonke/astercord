@@ -1,0 +1,65 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="AsterCord"
+        Width="460" Height="400" WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize"
+        Background="#1C1C1C" Foreground="#F2F2F2" UseLayoutRounding="True"
+        FontFamily="Segoe UI, Yu Gothic UI" FontSize="13" TextOptions.TextFormattingMode="Display">
+  <Window.Resources><!--styles--></Window.Resources>
+  <Border Background="#1C1C1C" Padding="18,12,18,16">
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <DockPanel Margin="0,0,-8,10">
+        <Button DockPanel.Dock="Right" Name="BtnRefresh" Style="{StaticResource Quiet}" Content="再読込"/>
+        <Button DockPanel.Dock="Right" Name="BtnPickCustomClient" Style="{StaticResource Quiet}" Content="場所を指定"/>
+        <Image Name="Mark" Width="20" Height="20" Margin="0,0,8,0"/>
+        <TextBlock Text="AsterCord" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+        <TextBlock Name="VersionText" Foreground="#999999" Margin="8,2,0,0" VerticalAlignment="Center"/>
+      </DockPanel>
+      <Border Grid.Row="1" Background="#222222" BorderBrush="#323232" BorderThickness="1" CornerRadius="4">
+        <ScrollViewer Name="ClientScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Name="ClientCards"/>
+        </ScrollViewer>
+      </Border>
+      <Expander Grid.Row="2" Name="AdvancedExpander" Header="詳細設定" IsExpanded="False" Margin="0,6,0,0">
+        <StackPanel>
+          <CheckBox Name="OptIntegrateShortcuts" IsChecked="True"><TextBlock Name="IntegrateShortcutLabel"/></CheckBox>
+          <UniformGrid Columns="2">
+            <CheckBox Name="OptAutoClose" IsChecked="True" Content="Discord を自動終了"/>
+            <CheckBox Name="OptAutostart" IsChecked="True" Content="Windows 自動起動"/>
+            <CheckBox Name="OptLaunchAfter" IsChecked="True" Content="導入後に起動"/>
+            <CheckBox Name="OptWasm" IsChecked="True" Content="追加プラグイン"/>
+            <CheckBox Name="OptIntegrateUri" IsChecked="True" Content="discord:// を統合"/>
+            <CheckBox Name="OptMigrate" Visibility="Collapsed" Content="Vencord 設定を移行"/>
+          </UniformGrid>
+          <DockPanel Margin="0,8,0,2">
+            <Button DockPanel.Dock="Right" Style="{StaticResource Quiet}" Name="Pick" Content="参照"/>
+            <TextBox Name="Folder" VerticalContentAlignment="Center" Background="#222222" BorderBrush="#323232" Foreground="#F2F2F2" Padding="6,2"/>
+          </DockPanel>
+          <TextBlock Name="Target" FontSize="12" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+      </Expander>
+      <TextBlock Name="UriHint" Grid.Row="3" Visibility="Collapsed" TextTrimming="CharacterEllipsis" Foreground="#C9C9C9"/>
+      <DockPanel Grid.Row="4" Margin="0,6,0,0" Height="30">
+        <TextBlock Name="Status" Text="導入する Discord を選択してください。" Foreground="#999999" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+      </DockPanel>
+      <ProgressBar Grid.Row="4" Name="Bar" VerticalAlignment="Bottom"/>
+      <Expander Name="DetailsExpander" Header="詳細ログ" Grid.Row="5" Visibility="Collapsed">
+        <StackPanel>
+          <TextBlock Name="OutcomeSummary" TextWrapping="Wrap" FontSize="12"/>
+          <TextBox Name="Result" Height="104" Foreground="#E6E6E6" Background="#222222" BorderThickness="0" Padding="6" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+          <Button Name="CopyPath" Style="{StaticResource Quiet}" HorizontalAlignment="Left"/>
+        </StackPanel>
+      </Expander>
+      <TextBlock Name="PhoenixNotice" Grid.Row="6" FontSize="12" Foreground="#B0B0B0" TextWrapping="Wrap"
+                 Text="※ Phoenix のアクセス権がないアカウントでは導入後に開けません。&#10;誤って導入した場合は「解除」で元に戻してください。"/>
+      <Grid Grid.Row="7" Margin="0,10,0,0">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="1.6*"/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Button Name="BtnInstall" Style="{StaticResource Primary}" Content="導入"/>
+        <Button Name="BtnRepair" Grid.Column="1" Margin="8,0,0,0" Content="修復"/>
+        <Button Name="BtnUninstall" Grid.Column="2" Margin="8,0,0,0" Style="{StaticResource Remove}" Content="解除"/>
+        <Button Name="BtnLaunch" Grid.Column="3" Margin="8,0,0,0" Content="起動"/>
+      </Grid>
+    </Grid>
+  </Border>
+</Window>

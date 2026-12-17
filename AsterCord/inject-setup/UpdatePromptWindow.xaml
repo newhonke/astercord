@@ -1,0 +1,22 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="AsterCord"
+        Width="380" Height="195" WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize"
+        Background="#1C1C1C" Foreground="#F2F2F2" UseLayoutRounding="True"
+        FontFamily="Segoe UI, Yu Gothic UI" FontSize="13" TextOptions.TextFormattingMode="Display">
+  <Window.Resources><!--styles--></Window.Resources>
+  <Border Background="#1C1C1C" Padding="18,12,18,16">
+    <Grid>
+      <StackPanel>
+        <TextBlock Text="AsterCord のアップデート" FontSize="16" FontWeight="SemiBold"/>
+        <TextBlock Name="Versions" FontSize="14" Margin="0,6,0,0"/>
+        <TextBlock Name="Reason" Foreground="#999999" FontSize="12" Margin="0,4,0,0"/>
+        <TextBlock Name="Status" FontSize="12" Foreground="#CCCCCC" TextTrimming="CharacterEllipsis"/>
+        <ProgressBar Name="Bar" Margin="0,3,0,0"/>
+      </StackPanel>
+      <DockPanel VerticalAlignment="Bottom">
+        <Button Name="Changes" Style="{StaticResource Quiet}" Content="変更内容" DockPanel.Dock="Right"/>
+        <Button Name="Apply" Style="{StaticResource Primary}" Content="今すぐ更新" Margin="0,0,8,0"/>
+        <Button Name="Later" Content="あとで" HorizontalAlignment="Left" IsCancel="True"/>
+      </DockPanel>
+    </Grid>
+  </Border>
+</Window>
