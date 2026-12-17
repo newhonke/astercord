@@ -436,7 +436,13 @@ fn analyze(log: &Logger) -> Option<Report> {
             use crate::hooks::diag::{self,Mode};
             page_ok = installed && diag::render() != Mode::Off;
             sidebar_ok = installed && diag::sidebar() != Mode::Off;
-            patched |= install_theme(log);
+            // AsterCord v0.5.1+: theme subsystem is disabled so Discord keeps its native theme.
+            const ASTERCORD_THEME_ENABLED: bool = false;
+            if ASTERCORD_THEME_ENABLED {
+                patched |= install_theme(log);
+            } else {
+                log.log("theme: disabled in AsterCord");
+            }
             patched |= install_tweaks(log);
             patched |= install_no_accidental_calls(log);
             patched |= install_voice_join(log);
@@ -3947,8 +3953,11 @@ fn install_view_wraps(
                     ),
                 );
             }
-            // Before the overlay and the modals: the picture is the innermost layer.
-            crate::worker::background_surface(&mut hooks, &scan, base, log);
+            // AsterCord v0.5.1+: theme background surface is disabled along with themes.
+            const ASTERCORD_THEME_BACKGROUND_ENABLED: bool = false;
+            if ASTERCORD_THEME_BACKGROUND_ENABLED {
+                crate::worker::background_surface(&mut hooks, &scan, base, log);
+            }
             overlay_prepared=crate::worker::overlay_surface(&mut hooks, &scan, base, log);
             crate::worker::modal_surface(&mut hooks, &scan, base, log);
             crate::worker::message_row_surface(&mut hooks, &scan, base, log);

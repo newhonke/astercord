@@ -350,12 +350,15 @@ impl Host {
         }
     }
 
-    /// The pages the sidebar lists: PhoeCord's own, and a plugin's while it is on.
+    /// The pages the sidebar lists: AsterCord's own (excluding Themes), and a plugin's while it is on.
     pub fn sidebar_pages(&self) -> Vec<PhoeCordPage> {
         let config = self.config();
         PhoeCordPage::ALL
             .into_iter()
-            .filter(|page| page.plugin().is_none_or(|id| config.is_enabled(id)))
+            .filter(|&page| {
+                page != PhoeCordPage::Themes
+                    && page.plugin().is_none_or(|id| config.is_enabled(id))
+            })
             .collect()
     }
 
@@ -895,4 +898,27 @@ fn window_page(state: &State, page: PhoeCordPage, ui: crate::ui::packages::Ui<'_
         plugin_pages::gave_up(plugin),
         ui,
     )
+}
+
+#[cfg(test)]
+mod astercord_theme_off_tests {
+    use super::*;
+    use crate::hooks::settings_sidebar::PhoeCordPage;
+
+    #[test]
+    fn sidebar_pages_hides_themes_in_astercord() {
+        let host = Host::new(
+            Plugins::Proxy("no-such-pipe".into()),
+            Paths {
+                config: PathBuf::from("nonexistent-config.toml"),
+                data: PathBuf::from("nonexistent-data"),
+            },
+            Arc::new(|_| {}),
+        );
+        let pages = host.sidebar_pages();
+        assert!(!pages.contains(&PhoeCordPage::Themes));
+        assert!(pages.contains(&PhoeCordPage::Main));
+        assert!(pages.contains(&PhoeCordPage::Plugins));
+        assert!(pages.contains(&PhoeCordPage::Backup));
+    }
 }
